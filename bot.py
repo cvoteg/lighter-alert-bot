@@ -9,6 +9,7 @@ from pathlib import Path
 import aiohttp
 
 from core import HELP, Store, dec, describe, fmt, parse_position, signed
+from hedges import HedgeMonitor, parse_message, funding_direction, direction_text
 
 LOG = logging.getLogger('lighter-alerts')
 
@@ -36,12 +37,18 @@ class Bot:
         self.owner = int(owner)
         self.store = Store(db_path)
         self.base = os.getenv('LIGHTER_BASE_URL', 'https://mainnet.zklighter.elliot.ai').rstrip('/')
+        self.bases = {'CORE': self.base, 'RH': os.getenv('LIGHTER_RH_BASE_URL','https://api.rh.lighter.xyz').rstrip('/')}
         self.interval = max(2, float(poll_seconds))
         self.markets = []
         self.prices = {}
         self.last_ok = 0
         self.offline = False
         self.started = time.monotonic()
+        self.other_markets = {}
+        self.other_prices = {}
+        self.other_ok = {}
+        self.funding_stats = {'CORE':{},'RH':{}}
+        self.hedges = HedgeMonitor(self.store)
 
     async def tg(self, method, **payload):
         # Never log HTTP exceptions: their URL contains the bot token.
@@ -54,10 +61,10 @@ class Bot:
 
     async def send(self, chat, text):
         for start in range(0, len(text), 3900):
-            await self.tg('sendMessage', chat_id=chat, text=text[start:start+3900])
+            await self.tg('sendMessage', chat_id=chat, text=text[start:start+3900], disable_notification=False)
 
-    async def refresh(self):
-        async with self.session.get(self.base + '/api/v1/orderBookDetails',
+    async def refresh(self, venue='CORE'):
+        async with self.session.get(self.bases[venue] + '/api/v1/orderBookDetails',
                                     timeout=aiohttp.ClientTimeout(total=15)) as response:
             response.raise_for_status()
             data = await response.json()
@@ -78,18 +85,27 @@ class Bot:
                 continue
         if not prices:
             raise ValueError('No valid Lighter mark prices')
-        self.markets, self.prices = markets, prices
-        self.last_ok = time.monotonic()
-        self.store.evaluate(prices)
+        if venue == 'CORE':
+            self.markets, self.prices = markets, prices
+            self.last_ok = time.monotonic()
+        else:
+            self.other_markets[venue], self.other_prices[venue] = markets, prices
+            self.other_ok[venue] = time.monotonic()
+        self.store.evaluate(prices, venue)
 
-    def fresh(self):
-        return self.last_ok > 0 and time.monotonic() - self.last_ok < max(15, self.interval * 3)
+    def fresh(self, venue='CORE'):
+        last = self.last_ok if venue == 'CORE' else self.other_ok.get(venue,0)
+        return last > 0 and time.monotonic() - last < max(15, self.interval * 3)
 
-    def resolve(self, symbol):
+    def prices_for(self, venue):
+        return self.prices if venue == 'CORE' else self.other_prices.get(venue,{})
+
+    def resolve(self, symbol, venue='CORE'):
         key = symbol.upper().lstrip('$')
-        found = [m for m in self.markets if m['symbol'].upper() == key]
+        markets = self.markets if venue == 'CORE' else self.other_markets.get(venue,[])
+        found = [m for m in markets if m['symbol'].upper() == key]
         if len(found) != 1:
-            raise ValueError(f'Тикер {symbol} не найден однозначно среди активных perpetual-рынков Lighter. '
+            raise ValueError(f'Тикер {symbol} не найден однозначно среди активных perpetual-рынков {venue}. '
                              'Проверь написание через /markets. Бот не исправляет тикеры автоматически.')
         return found[0]
 
@@ -121,12 +137,45 @@ class Bot:
             finally:
                 demo.db.close()
         elif command == '/status':
-            age = int(time.monotonic() - self.last_ok) if self.last_ok else None
-            state = (f'Цены обновлены {age} сек. назад.' if age is not None else 'Цены ещё не получены.')
-            await self.send(chat, state + f'\nРынков: {len(self.markets)}.\n'
-                            f'Интервал проверки: {self.interval:g} сек.\n'
-                            f'Активных позиций: {len(self.store.rows(chat))}.' +
-                            ('\n⚠️ Свежих котировок нет.' if not self.fresh() else ''))
+            lines = []
+            for venue in ('CORE','RH'):
+                last = self.last_ok if venue=='CORE' else self.other_ok.get(venue,0)
+                age = int(time.monotonic()-last) if last else None
+                lines.append(f'{venue}: '+(f'цены {age} сек. назад' if age is not None else 'нет цен')+
+                             (' ⚠️' if not self.fresh(venue) else ' ✅'))
+                fresh_stats = sum(time.time()-x.get('received_at',0)<30 for x in self.funding_stats[venue].values())
+                lines.append(f'Фандинг {venue}: {fresh_stats} свежих рынков')
+            await self.send(chat,'\n'.join(lines)+f'\nПозиций: {len(self.store.rows(chat))}; хеджей: {len(self.hedges.rows(chat))}.')
+        elif command == '/hedges':
+            rows=self.hedges.rows(chat)
+            if not rows:
+                await self.send(chat,'Активных хеджей нет. Формат — /help.')
+            for row in rows:
+                legs=self.store.db.execute('SELECT * FROM positions WHERE id IN (?,?)',(row['core_id'],row['rh_id'])).fetchall()
+                details='\n'.join(f'{r["venue"]} {r["side"].upper()} · позиция #{r["id"]}' for r in legs)
+                await self.send(chat,f'H{row["id"]} {row["symbol"]}\n'+details+'\nУдалить связку: /deletehedge '+str(row['id']))
+        elif command == '/deletehedge':
+            try:
+                ident=int(text.split()[1].lstrip('Hh'))
+            except (ValueError,IndexError):
+                raise ValueError('Пример: /deletehedge 1')
+            await self.send(chat,'Связка и её алерты удалены.' if self.hedges.remove(chat,ident) else 'Хедж не найден.')
+        elif command == '/funding':
+            symbol=text.partition(' ')[2].strip().upper().lstrip('$')
+            if not symbol:
+                raise ValueError('Пример: /funding AAPL')
+            samples=[]
+            for venue in ('CORE','RH'):
+                market=self.resolve(symbol,venue)
+                stat=self.funding_stats[venue].get(int(market['market_id']))
+                if not stat or time.time()-stat.get('received_at',0)>30 or stat.get('current_funding_rate') is None:
+                    raise ValueError(f'Нет свежего фандинга {venue} для {symbol}.')
+                samples.append(stat)
+            c,r=samples
+            direction=funding_direction(c['current_funding_rate'],r['current_funding_rate'])
+            await self.send(chat,f'{symbol}\nCORE: {fmt(c["current_funding_rate"])}%/час\n'
+                            f'RH: {fmt(r["current_funding_rate"])}%/час\n'+direction_text(direction)+
+                            '\nПредварительное направление. Начисление буста бот не подтверждает.')
         elif command == '/markets':
             query = text.partition(' ')[2].strip().upper().lstrip('$')
             symbols = sorted(m['symbol'] for m in self.markets if query in m['symbol'].upper())
@@ -139,10 +188,10 @@ class Bot:
                 await self.send(chat, 'Активных позиций нет.\n\n' + HELP)
             for row in rows:
                 p = self.store.position(row)
-                price = self.prices.get(row['market'])
+                price = self.prices_for(row['venue']).get(row['market'])
                 current = (f'\nСейчас: {signed(p.roi(price))} / mark {fmt(price)}'
-                           if price is not None and self.fresh() else '\nСвежая цена недоступна.')
-                await self.send(chat, f'#{row["id"]}\n' + describe(p) + current)
+                           if price is not None and self.fresh(row['venue']) else '\nСвежая цена недоступна.')
+                await self.send(chat, f'#{row["id"]} {row["venue"]}\n' + describe(p) + current)
         elif command == '/delete':
             try:
                 ident = int(text.split()[1])
@@ -152,22 +201,34 @@ class Bot:
         elif command.startswith('/'):
             await self.send(chat, HELP)
         else:
-            if not self.fresh():
-                raise ValueError('Свежие цены Lighter пока недоступны. Попробуй позже; /status покажет состояние.')
-            p = parse_position(text)
-            market = self.resolve(p.symbol)
-            if int(market['market_id']) not in self.prices:
-                raise ValueError('Для этого инструмента сейчас недоступна mark price.')
-            p.symbol = market['symbol']
-            ident = self.store.add(chat, update['update_id'], int(market['market_id']), p)
-            lines = []
-            for kind in ('tp', 'sl'):
-                levels = [signed(level) for event, level, k in p.levels() if k == kind and not event.endswith('_hit')]
-                lines.append(('Тейк' if kind == 'tp' else 'Стоп') + ': ' + (', '.join(levels) or 'только достижение цели'))
-            await self.send(chat, f'✅ Позиция #{ident} сохранена\n' + describe(p) +
-                            '\n\nПредупреждения:\n' + '\n'.join(lines) +
-                            '\nЕсли пороги уже пройдены, уведомлю сразу.\nБез комиссий и funding.')
-            self.store.evaluate(self.prices)
+            parsed=parse_message(text)
+            legs=[]
+            for venue,p in parsed:
+                if not self.fresh(venue):
+                    raise ValueError(f'Свежие цены {venue} недоступны. Позиции не добавлены; проверь /status.')
+                market=self.resolve(p.symbol,venue)
+                mid=int(market['market_id'])
+                if mid not in self.prices_for(venue):
+                    raise ValueError(f'Нет mark price {venue} для {p.symbol}. Позиции не добавлены.')
+                p.symbol=market['symbol']
+                legs.append((venue,p,mid))
+            if len(legs)==2:
+                ids=self.hedges.add(chat,update['update_id'],legs)
+            else:
+                v,p,mid=legs[0]
+                ids={v:self.store.add(chat,update['update_id'],mid,p,v)}
+            parts=[]
+            for venue,p,mid in legs:
+                levels=[]
+                for kind in ('tp','sl'):
+                    values=[signed(level) for event,level,k in p.levels() if k==kind and not event.endswith('_hit')]
+                    levels.append(('Тейк' if kind=='tp' else 'Стоп')+': '+(', '.join(values) or 'только достижение цели'))
+                parts.append(f'#{ids[venue]} {venue}\n'+describe(p)+'\nПредупреждения: '+ '; '.join(levels))
+            await self.send(chat,'✅ Сохранено\n\n'+'\n\n'.join(parts)+
+                ('\n\nКонтроль фандинга включён: /hedges.' if len(legs)==2 else '')+
+                '\nБез комиссий и funding. Если пороги уже пройдены, уведомлю сразу.')
+            for venue,p,mid in legs:
+                self.store.evaluate(self.prices_for(venue),venue)
 
     async def updates(self):
         offset = int(self.store.get('telegram_offset'))
@@ -190,25 +251,81 @@ class Bot:
                 LOG.warning('Telegram connection unavailable; retrying')
                 await asyncio.sleep(3)
 
-    async def prices_loop(self):
+    async def prices_loop(self, venue='CORE'):
+        offline=False
         while True:
-            started = time.monotonic()
+            started=time.monotonic()
             try:
-                await self.refresh()
-                if self.offline:
-                    await self.send(self.owner, '✅ Связь с Lighter восстановлена. Отслеживание продолжается.')
-                    self.offline = False
-            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TelegramError):
-                LOG.warning('Market refresh unavailable; retrying')
-            reference = self.last_ok or self.started
-            if time.monotonic() - reference > 30 and not self.offline:
+                await self.refresh(venue)
+                if offline:
+                    await self.send(self.owner,f'✅ Цены {venue} восстановлены.')
+                    offline=False
+            except (aiohttp.ClientError,asyncio.TimeoutError,ValueError,KeyError,TelegramError):
+                LOG.warning('Market refresh unavailable for %s; retrying',venue)
+            last=self.last_ok if venue=='CORE' else self.other_ok.get(venue,0)
+            if time.monotonic()-(last or self.started)>30 and not offline:
                 try:
-                    await self.send(self.owner, '⚠️ Более 30 секунд нет новых цен Lighter. '
-                                    'Алерты временно недоступны. Повторяю подключение.')
-                    self.offline = True
-                except (aiohttp.ClientError, asyncio.TimeoutError, TelegramError):
+                    await self.send(self.owner,f'⚠️ Более 30 секунд нет новых цен {venue}. Алерты этой площадки временно недоступны.')
+                    offline=True
+                except (aiohttp.ClientError,asyncio.TimeoutError,TelegramError):
                     pass
-            await asyncio.sleep(max(0.1, self.interval - (time.monotonic() - started)))
+            await asyncio.sleep(max(0.1,self.interval-(time.monotonic()-started)))
+
+    async def funding_stream(self,venue):
+        while True:
+            try:
+                url=self.bases[venue].replace('https:','wss:').replace('http:','ws:')+'/stream'
+                async with self.session.ws_connect(url,heartbeat=20,receive_timeout=40) as ws:
+                    self.funding_stats[venue]={}
+                    await ws.send_json({'type':'subscribe','channel':'market_stats/all'})
+                    async for message in ws:
+                        if message.type!=aiohttp.WSMsgType.TEXT:
+                            continue
+                        data=json.loads(message.data)
+                        if data.get('type')=='ping':
+                            await ws.send_json({'type':'pong'})
+                        rows=data.get('market_stats',{})
+                        if isinstance(rows,dict) and 'market_id' in rows:
+                            rows={str(rows['market_id']):rows}
+                        if not isinstance(rows,dict):
+                            continue
+                        for key,stat in rows.items():
+                            if not isinstance(stat,dict) or not key.isdigit():
+                                continue
+                            # Require funding fields in this message; no stale-field refresh.
+                            if 'current_funding_rate' not in stat:
+                                continue
+                            stat['received_at']=time.time()
+                            self.funding_stats[venue][int(key)]=stat
+            except (aiohttp.ClientError,asyncio.TimeoutError,ValueError,KeyError):
+                LOG.warning('Funding stream unavailable for %s; retrying',venue)
+            finally:
+                self.funding_stats[venue]={}
+            await asyncio.sleep(3)
+
+    async def funding_loop(self):
+        offline=False
+        while True:
+            try:
+                self.hedges.evaluate(self.funding_stats)
+                active=self.hedges.rows()
+                now=time.time()
+                missing=False
+                for row in active:
+                    for venue,key in [('CORE','core_id'),('RH','rh_id')]:
+                        leg=self.store.db.execute('SELECT market FROM positions WHERE id=?',(row[key],)).fetchone()
+                        stat=self.funding_stats[venue].get(leg['market']) if leg else None
+                        if not stat or now-stat.get('received_at',0)>30:
+                            missing=True
+                if active and missing and time.monotonic()-self.started>35 and not offline:
+                    await self.send(self.owner,'⚠️ Нет свежего фандинга одной из площадок для твоего хеджа. Сигналы направления временно недоступны.')
+                    offline=True
+                elif offline and not missing:
+                    await self.send(self.owner,'✅ Данные фандинга восстановлены.')
+                    offline=False
+            except (ValueError,KeyError,TelegramError,aiohttp.ClientError,asyncio.TimeoutError):
+                LOG.warning('Funding monitor unavailable; retrying')
+            await asyncio.sleep(1)
 
     async def deliver(self):
         while True:
@@ -245,7 +362,9 @@ async def main():
         if webhook.get('url'):
             raise SystemExit('У бота установлен webhook. Используй отдельного бота без webhook для этого проекта.')
         LOG.info('Bot started; only the configured Telegram owner can use it')
-        await asyncio.gather(bot.prices_loop(), bot.updates(), bot.deliver())
+        await asyncio.gather(bot.prices_loop('CORE'), bot.prices_loop('RH'),
+                             bot.funding_stream('CORE'),bot.funding_stream('RH'),
+                             bot.funding_loop(),bot.updates(),bot.deliver())
 
 
 if __name__ == '__main__':

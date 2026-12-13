@@ -61,7 +61,15 @@ class Position:
 
 
 NUMBER = r'[+-]?\d+(?:[.,]\d+)?'
-HELP = '''Отправь позицию одним сообщением:
+HELP = '''Хедж одним сообщением (CORE = Lighter, RH = Lighter Robinhood Chain):
+$AAPL CORE шорт x20 вход 340 стоп -40% тейк +40%; RH лонг x20 вход 340.1 стоп -40% тейк +40%
+
+Стоп и тейк задаются отдельно каждой ноге — ценами или доходностью с плечом.
+/hedges — связки
+/deletehedge 1 — удалить связку
+/funding AAPL — направление по текущим ставкам
+
+Одна позиция (старый формат = CORE; для RH добавь RH после тикера):
 $BTC лонг x10 вход 95000 тейк +40% стоп -40%
 или цены:
 $BTC x10 вход 95000 тейк 98800 стоп 91200
@@ -172,6 +180,10 @@ class Store:
           UNIQUE(position_id,event));
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         ''')
+        columns = {r[1] for r in self.db.execute('PRAGMA table_info(positions)')}
+        if 'venue' not in columns:
+            self.db.execute("ALTER TABLE positions ADD COLUMN venue TEXT NOT NULL DEFAULT 'CORE'")
+            self.db.commit()
 
     def get(self, key, default='0'):
         row = self.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
@@ -181,11 +193,11 @@ class Store:
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', (key, str(value)))
 
-    def add(self, chat, source, market, p):
+    def add(self, chat, source, market, p, venue='CORE'):
         with self.db:
             self.db.execute('''INSERT OR IGNORE INTO positions
-            (chat,source,market,symbol,side,leverage,entry,tp,sl) VALUES (?,?,?,?,?,?,?,?,?)''',
-                (chat, source, market, p.symbol, p.side, str(p.leverage), str(p.entry), str(p.tp), str(p.sl)))
+            (chat,source,market,symbol,side,leverage,entry,tp,sl,venue) VALUES (?,?,?,?,?,?,?,?,?,?)''',
+                (chat, source, market, p.symbol, p.side, str(p.leverage), str(p.entry), str(p.tp), str(p.sl),venue))
         return self.db.execute('SELECT id FROM positions WHERE source=?', (source,)).fetchone()[0]
 
     def rows(self, chat=None):
@@ -206,9 +218,11 @@ class Store:
             self.db.execute('DELETE FROM positions WHERE id=?', (ident,))
             return True
 
-    def evaluate(self, prices):
+    def evaluate(self, prices, venue='CORE'):
         with self.db:
             for row in self.rows():
+                if row['venue'] != venue:
+                    continue
                 if row['market'] not in prices:
                     continue
                 price = dec(prices[row['market']])
@@ -225,7 +239,7 @@ class Store:
                         gap = abs(target - threshold)
                         title = f'⚠️ Порог за {fmt(gap)} п.п. до {label}: {signed(threshold)}'
                         foot = ''
-                    body = (f'{title}\n#{row["id"]} {p.symbol} · '
+                    body = (f'{title}\n#{row["id"]} {row["venue"]} {p.symbol} · '
                             f'{"ЛОНГ" if p.side == "long" else "ШОРТ"} · x{fmt(p.leverage)}\n'
                             f'Сейчас: {signed(p.roi(price))}\nMark price: {fmt(price)}\n'
                             f'Цель: {signed(target)}\nБез комиссий и funding.' + foot)
