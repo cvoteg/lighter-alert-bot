@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 from bot import Bot
 from core import Store, parse_position
-from hedges import HedgeMonitor, parse_message, funding_direction
+from hedges import HedgeMonitor, parse_message, funding_direction, hourly_from_rest, rate_text, FundingHealth
 
 MESSAGE='$AAPL CORE шорт x20 вход 340 стоп -40% тейк +40%; RH лонг x10 вход 340.1 стоп -30% тейк +50%'
 
@@ -136,6 +136,74 @@ class HedgeCommands(unittest.IsolatedAsyncioTestCase):
         b.tg=AsyncMock()
         await b.send(123,'alert')
         self.assertIs(b.tg.call_args.kwargs['disable_notification'],False)
+        b.store.db.close()
+
+
+class FundingRegression(unittest.TestCase):
+    def test_aapl_units_match_rh_interface(self):
+        hourly=hourly_from_rest('0.000032')
+        self.assertEqual(hourly,D('0.0004'))
+        self.assertEqual(rate_text(hourly),'0.0032% / 8 ч · 0.0004% / 1 ч')
+
+    def test_conversion_is_not_100x_or_8x_wrong(self):
+        self.assertEqual(hourly_from_rest('-0.0001'),D('-0.00125'))
+        self.assertEqual(hourly_from_rest('0.000047999999999999994'),D('0.0006'))
+
+    def test_short_stale_gap_never_generates_lost_recovered_pair(self):
+        health=FundingHealth()
+        self.assertIsNone(health.observe(True,0))
+        self.assertIsNone(health.observe(True,8))
+        self.assertIsNone(health.observe(False,9))
+        self.assertIsNone(health.observe(False,100))
+
+    def test_sustained_failure_and_stable_recovery_once(self):
+        health=FundingHealth()
+        self.assertIsNone(health.observe(True,0))
+        self.assertEqual(health.observe(True,45),'lost')
+        health.acknowledge('lost')
+        self.assertIsNone(health.observe(True,46))
+        self.assertIsNone(health.observe(False,47))
+        self.assertIsNone(health.observe(True,48))
+        self.assertIsNone(health.observe(False,60))
+        self.assertEqual(health.observe(False,70),'restored')
+        health.acknowledge('restored')
+        self.assertIsNone(health.observe(False,71))
+
+    def test_failed_outage_delivery_does_not_allow_recovery_message(self):
+        health=FundingHealth()
+        health.observe(True,0)
+        self.assertEqual(health.observe(True,45),'lost')
+        self.assertIsNone(health.observe(False,46))
+        self.assertIsNone(health.observe(False,100))
+
+    def test_removing_last_hedge_does_not_fake_recovery(self):
+        health=FundingHealth()
+        health.observe(True,0)
+        health.observe(True,45)
+        health.acknowledge('lost')
+        self.assertIsNone(health.observe(False,50,active=False))
+        self.assertIsNone(health.observe(False,100))
+
+
+class FundingRESTRegression(unittest.IsolatedAsyncioTestCase):
+    async def test_only_own_exchange_and_missing_markets_not_retained(self):
+        class Response:
+            async def __aenter__(self):return self
+            async def __aexit__(self,*args):pass
+            def raise_for_status(self):pass
+            async def json(self):
+                return {'code':200,'funding_rates':[
+                  {'market_id':10,'symbol':'AAPL','exchange':'binance','rate':.04},
+                  {'market_id':10,'symbol':'AAPL','exchange':'lighter','rate':.000032}]}
+        class Session:
+            def get(self,*args,**kwargs):return Response()
+        b=Bot(Session(),'fake',123,':memory:')
+        b.funding_stats['RH']={10:{'funding_rate':'.0004','funding_timestamp':3500000},
+                               20:{'current_funding_rate':'99','received_at':time.time()}}
+        await b.refresh_funding('RH')
+        self.assertEqual(b.funding_stats['RH'][10]['current_funding_rate'],D('.0004'))
+        self.assertNotIn(20,b.funding_stats['RH'])
+        self.assertEqual(b.funding_stats['RH'][10]['funding_timestamp'],3500000)
         b.store.db.close()
 
 

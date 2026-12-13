@@ -9,7 +9,7 @@ from pathlib import Path
 import aiohttp
 
 from core import HELP, Store, dec, describe, fmt, parse_position, signed
-from hedges import HedgeMonitor, parse_message, funding_direction, direction_text
+from hedges import HedgeMonitor, parse_message, funding_direction, direction_text, hourly_from_rest, rate_text, FundingHealth
 
 LOG = logging.getLogger('lighter-alerts')
 
@@ -173,8 +173,8 @@ class Bot:
                 samples.append(stat)
             c,r=samples
             direction=funding_direction(c['current_funding_rate'],r['current_funding_rate'])
-            await self.send(chat,f'{symbol}\nCORE: {fmt(c["current_funding_rate"])}%/час\n'
-                            f'RH: {fmt(r["current_funding_rate"])}%/час\n'+direction_text(direction)+
+            await self.send(chat,f'{symbol}\nCORE: {rate_text(c["current_funding_rate"])}\n'
+                            f'RH: {rate_text(r["current_funding_rate"])}\n'+direction_text(direction)+
                             '\nПредварительное направление. Начисление буста бот не подтверждает.')
         elif command == '/markets':
             query = text.partition(' ')[2].strip().upper().lstrip('$')
@@ -276,7 +276,6 @@ class Bot:
             try:
                 url=self.bases[venue].replace('https:','wss:').replace('http:','ws:')+'/stream'
                 async with self.session.ws_connect(url,heartbeat=20,receive_timeout=40) as ws:
-                    self.funding_stats[venue]={}
                     await ws.send_json({'type':'subscribe','channel':'market_stats/all'})
                     async for message in ws:
                         if message.type!=aiohttp.WSMsgType.TEXT:
@@ -292,19 +291,58 @@ class Bot:
                         for key,stat in rows.items():
                             if not isinstance(stat,dict) or not key.isdigit():
                                 continue
-                            # Require funding fields in this message; no stale-field refresh.
-                            if 'current_funding_rate' not in stat:
+                            # WS is used for the last published settlement only. Current
+                            # rates/freshness come from independent REST snapshots.
+                            if 'funding_rate' not in stat or 'funding_timestamp' not in stat:
                                 continue
-                            stat['received_at']=time.time()
-                            self.funding_stats[venue][int(key)]=stat
+                            current=self.funding_stats[venue].setdefault(int(key),{})
+                            current.update(funding_rate=stat['funding_rate'],
+                                           funding_timestamp=stat['funding_timestamp'],
+                                           settled_received_at=time.time())
             except (aiohttp.ClientError,asyncio.TimeoutError,ValueError,KeyError):
                 LOG.warning('Funding stream unavailable for %s; retrying',venue)
             finally:
-                self.funding_stats[venue]={}
+                for stat in self.funding_stats[venue].values():
+                    stat.pop('settled_received_at',None)
+                    stat.pop('funding_timestamp',None)
+                    stat.pop('funding_rate',None)
             await asyncio.sleep(3)
 
+    async def refresh_funding(self,venue):
+        async with self.session.get(self.bases[venue]+'/api/v1/funding-rates',
+                                    timeout=aiohttp.ClientTimeout(total=12)) as response:
+            response.raise_for_status()
+            data=await response.json()
+        if data.get('code')!=200 or not isinstance(data.get('funding_rates'),list):
+            raise ValueError('Invalid funding snapshot')
+        now=time.time()
+        rates={}
+        for row in data['funding_rates']:
+            if row.get('exchange')!='lighter':
+                continue
+            mid=int(row['market_id'])
+            if mid in rates:
+                raise ValueError('Duplicate own-venue funding rate')
+            rates[mid]=dict(self.funding_stats[venue].get(mid,{}),
+                            current_funding_rate=hourly_from_rest(row['rate']),
+                            received_at=now,source='REST /funding-rates',symbol=row['symbol'])
+        if not rates:
+            raise ValueError('No own-venue funding rates')
+        # A complete fresh response replaces the current-rate map: missing markets
+        # must not silently retain an old estimate.
+        self.funding_stats[venue]=rates
+
+    async def funding_poll(self,venue):
+        while True:
+            started=time.monotonic()
+            try:
+                await self.refresh_funding(venue)
+            except (aiohttp.ClientError,asyncio.TimeoutError,ValueError,KeyError):
+                LOG.warning('REST funding snapshot unavailable for %s; retrying',venue)
+            await asyncio.sleep(max(1,10-(time.monotonic()-started)))
+
     async def funding_loop(self):
-        offline=False
+        health=FundingHealth()
         while True:
             try:
                 self.hedges.evaluate(self.funding_stats)
@@ -315,14 +353,16 @@ class Bot:
                     for venue,key in [('CORE','core_id'),('RH','rh_id')]:
                         leg=self.store.db.execute('SELECT market FROM positions WHERE id=?',(row[key],)).fetchone()
                         stat=self.funding_stats[venue].get(leg['market']) if leg else None
-                        if not stat or now-stat.get('received_at',0)>30:
+                        if not stat or now-stat.get('received_at',0)>30 or stat.get('current_funding_rate') is None:
                             missing=True
-                if active and missing and time.monotonic()-self.started>35 and not offline:
-                    await self.send(self.owner,'⚠️ Нет свежего фандинга одной из площадок для твоего хеджа. Сигналы направления временно недоступны.')
-                    offline=True
-                elif offline and not missing:
-                    await self.send(self.owner,'✅ Данные фандинга восстановлены.')
-                    offline=False
+                event=health.observe(missing,time.monotonic(),active=bool(active))
+                if event=='lost':
+                    await self.send(self.owner,'⚠️ Подтверждена потеря свежего фандинга для твоего хеджа. '
+                                    'Свежие ставки длительно недоступны. Сигналы направления временно недоступны.')
+                    health.acknowledge(event)
+                elif event=='restored':
+                    await self.send(self.owner,'✅ Данные фандинга восстановлены: обе площадки снова дают свежие ставки.')
+                    health.acknowledge(event)
             except (ValueError,KeyError,TelegramError,aiohttp.ClientError,asyncio.TimeoutError):
                 LOG.warning('Funding monitor unavailable; retrying')
             await asyncio.sleep(1)
@@ -364,6 +404,7 @@ async def main():
         LOG.info('Bot started; only the configured Telegram owner can use it')
         await asyncio.gather(bot.prices_loop('CORE'), bot.prices_loop('RH'),
                              bot.funding_stream('CORE'),bot.funding_stream('RH'),
+                             bot.funding_poll('CORE'),bot.funding_poll('RH'),
                              bot.funding_loop(),bot.updates(),bot.deliver())
 
 

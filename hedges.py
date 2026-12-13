@@ -38,6 +38,49 @@ def funding_direction(core, rh, epsilon=0):
     return 'rh_short' if gap>0 else 'core_short'
 
 
+def hourly_from_rest(rate):
+    # /funding-rates: fraction per 8h. WS market_stats: percent per 1h.
+    # Round only floating-point serialisation dust, not to the WS's 4 decimals.
+    return (dec(rate)*100/8).quantize(dec('0.000000000001'))
+
+
+def rate_text(hourly):
+    return f'{fmt(dec(hourly)*8)}% / 8 ч · {fmt(hourly)}% / 1 ч'
+
+
+class FundingHealth:
+    """Alert only on sustained failure; recovery only after a delivered outage."""
+    def __init__(self, loss_delay=45, recovery_delay=10):
+        self.loss_delay,self.recovery_delay=loss_delay,recovery_delay
+        self.bad_since=self.good_since=None
+        self.notified=False
+
+    def observe(self, missing, now, active=True):
+        if not active:
+            self.bad_since=self.good_since=None
+            self.notified=False
+            return None
+        if missing:
+            self.good_since=None
+            if self.bad_since is None:
+                self.bad_since=now
+            if not self.notified and now-self.bad_since>=self.loss_delay:
+                return 'lost'
+        else:
+            self.bad_since=None
+            if not self.notified:
+                self.good_since=None
+            else:
+                if self.good_since is None:
+                    self.good_since=now
+                if now-self.good_since>=self.recovery_delay:
+                    return 'restored'
+        return None
+
+    def acknowledge(self,event):
+        self.notified=event=='lost'
+
+
 def direction_text(direction):
     return {'rh_short':'RH SHORT / CORE LONG','core_short':'CORE SHORT / RH LONG',
             'neutral':'Ставки равны или разница ниже порога; устойчивого направления нет.'}[direction]
@@ -117,8 +160,8 @@ class HedgeMonitor:
                 body=(f'{row["symbol"]} · хедж H{row["id"]}\n'
                       f'Твоя связка: {direction_text(actual)}\n'
                       f'По текущим ставкам: {direction_text(current)}\n'
-                      f'CORE: {fmt(c["current_funding_rate"])}%/час\n'
-                      f'RH: {fmt(r["current_funding_rate"])}%/час\n'
+                      f'CORE: {rate_text(c["current_funding_rate"])}\n'
+                      f'RH: {rate_text(r["current_funding_rate"])}\n'
                       f'До конца часа: {60-minute} мин.\n'
                       'Предварительное направление для hedge boost; до конца часа может измениться. '
                       'Начисление ×2,5 не гарантировано. Сделки бот не выполняет.')
@@ -143,12 +186,14 @@ class HedgeMonitor:
                     db.execute('UPDATE hedges SET reminder=? WHERE id=?',(hour,row['id']))
                 stamp=c.get('funding_timestamp')
                 if (stamp and stamp==r.get('funding_timestamp') and int(stamp)<=now*1000
+                    and now-c.get('settled_received_at',c['received_at'])<=30
+                    and now-r.get('settled_received_at',r['received_at'])<=30
                     and row['settled']!=int(stamp) and c.get('funding_rate') is not None and r.get('funding_rate') is not None):
                     direction=funding_direction(c['funding_rate'],r['funding_rate'],epsilon)
                     if row['settled'] is not None:
                         self.queue(row,f'settled:{stamp}',f'🕒 {row["symbol"]} — опубликован расчёт фандинга\n'
                           f'Время UTC: {datetime.fromtimestamp(int(stamp)/1000,timezone.utc):%d.%m %H:%M}\n'
-                          f'CORE: {fmt(c["funding_rate"])}%/час · RH: {fmt(r["funding_rate"])}%/час\n'
+                          f'CORE: {rate_text(c["funding_rate"])}\nRH: {rate_text(r["funding_rate"])}\n'
                           f'Направление по опубликованным ставкам: {direction_text(direction)}\n'
                           'Это сравнение ставок, а не подтверждение начисления поинтов.')
                     db.execute('UPDATE hedges SET settled=? WHERE id=?',(int(stamp),row['id']))
