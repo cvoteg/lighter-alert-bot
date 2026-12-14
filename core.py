@@ -1,6 +1,8 @@
 """Parsing, leveraged ROI and durable alert delivery; no exchange credentials."""
 import re
 import sqlite3
+import time
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
@@ -61,30 +63,29 @@ class Position:
 
 
 NUMBER = r'[+-]?\d+(?:[.,]\d+)?'
-HELP = '''Хедж одним сообщением (CORE = Lighter, RH = Lighter Robinhood Chain):
+HELP = """Позиции CORE и RH одним сообщением:
 $AAPL CORE шорт x20 вход 340 стоп -40% тейк +40%; RH лонг x20 вход 340.1 стоп -40% тейк +40%
 
-Стоп и тейк задаются отдельно каждой ноге — ценами или доходностью с плечом.
-/hedges — связки
-/deletehedge 1 — удалить связку
-/funding AAPL — направление по текущим ставкам
-
-Одна позиция (старый формат = CORE; для RH добавь RH после тикера):
+Отдельная позиция:
 $BTC лонг x10 вход 95000 тейк +40% стоп -40%
-или цены:
-$BTC x10 вход 95000 тейк 98800 стоп 91200
+Для RH добавь RH после тикера. Стоп/тейк без % — цена, с % — доходность на исходную маржу с плечом. Для % нужно направление.
 
-Для целей в % укажи лонг/шорт. Для цен направление определю по тейку и стопу.
-При стопе -40% предупреждения на -30% и -35%; при тейке +40% — на +30% и +35%. Проценты учитывают плечо, без комиссий и funding.
+При стопе -40%: предупреждения на -30% и -35%. На каждом пороге — до 3 push с интервалом 10 сек. На 5 п.п. — критический сигнал.
+При достижении цели или отходе цены от порога оставшиеся предупреждения отменяются. Повторный подход к уже сработавшему порогу не запускает бесконечные повторы.
 
-/list — позиции
+/list — все позиции
+/hedges — сохранённые пары (только ценовые алерты)
 /delete 12 — удалить позицию №12
-/markets AAPL — поиск инструмента
-/status — состояние цен
-/test — тестовые алерты -30% и -35%
-/help — эта инструкция
+/deletehedge 1 — удалить обе ноги пары H1
+/markets AAPL — поиск
+/status — получение цен
+/test — 3 ускоренных тестовых push, без Bark
+/alarmtest — тест сигнала Bark
+/ack 12 — остановить текущие повторы позиции №12
+/help — инструкция
 
-Бот уведомляет по mark price Lighter и не выставляет биржевые ордера. После достижения TP или SL отслеживание этой записи заканчивается.'''
+Бот использует mark price площадки, сделки не выполняет и исполнение ордеров не проверяет. Ценовые алерты не гарантируют закрытие до стопа/ликвидации. Расчёт доходности без комиссий и funding."""
+
 
 
 def parse_position(text):
@@ -185,6 +186,21 @@ class Store:
             self.db.execute("ALTER TABLE positions ADD COLUMN venue TEXT NOT NULL DEFAULT 'CORE'")
             self.db.commit()
 
+        outbox_columns={r[1] for r in self.db.execute('PRAGMA table_info(outbox)')}
+        additions={'repeat_total':'INTEGER NOT NULL DEFAULT 1',
+                   'delivered_count':'INTEGER NOT NULL DEFAULT 0',
+                   'next_at':'REAL NOT NULL DEFAULT 0',
+                   'priority':'INTEGER NOT NULL DEFAULT 0',
+                   'alarm_state':"TEXT NOT NULL DEFAULT 'none'"}
+        with self.db:
+            for name,kind in additions.items():
+                if name not in outbox_columns:
+                    self.db.execute(f'ALTER TABLE outbox ADD COLUMN {name} {kind}')
+            if 'delivered_count' not in outbox_columns:
+                self.db.execute('UPDATE outbox SET delivered_count=1 WHERE sent=1')
+            # Discard only queued funding notifications, retaining all positions.
+            self.db.execute("UPDATE outbox SET sent=1 WHERE event LIKE 'hedge:%'")
+
     def get(self, key, default='0'):
         row = self.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
         return row[0] if row else default
@@ -218,40 +234,100 @@ class Store:
             self.db.execute('DELETE FROM positions WHERE id=?', (ident,))
             return True
 
-    def evaluate(self, prices, venue='CORE'):
+    def evaluate(self, prices, venue='CORE', now=None):
+        now=time.time() if now is None else now
         with self.db:
             for row in self.rows():
-                if row['venue'] != venue:
+                if row['venue']!=venue or row['market'] not in prices:
                     continue
-                if row['market'] not in prices:
+                price=dec(prices[row['market']])
+                if price<=0:
                     continue
-                price = dec(prices[row['market']])
-                if price <= 0:
+                p=self.position(row)
+                events=p.events(price)
+                # Prefer the nearest threshold. Never deliver a delayed 10pp
+                # warning when the price is already at 5pp or at the target.
+                selected=events[-1] if events else None
+                for old in self.db.execute("SELECT id,event FROM outbox WHERE position_id=? AND sent=0",(row['id'],)).fetchall():
+                    if old['event'] in ('tp_10','tp_5','sl_10','sl_5') and (not selected or old['event']!=selected[0]):
+                        self.db.execute("UPDATE outbox SET sent=1,alarm_state=CASE WHEN alarm_state='pending' THEN 'cancelled' ELSE alarm_state END WHERE id=?",(old['id'],))
+                if not selected:
                     continue
-                p = self.position(row)
-                for event, threshold, kind in p.events(price):
-                    label = 'тейка' if kind == 'tp' else 'стопа'
-                    target = p.tp if kind == 'tp' else p.sl
-                    if event.endswith('_hit'):
-                        title = f'🔔 Цена достигла уровня {label} {signed(target)}.'
-                        foot = '\nОтслеживание завершено. Исполнение ордера бот не проверяет.'
-                    else:
-                        gap = abs(target - threshold)
-                        title = f'⚠️ Порог за {fmt(gap)} п.п. до {label}: {signed(threshold)}'
-                        foot = ''
-                    body = (f'{title}\n#{row["id"]} {row["venue"]} {p.symbol} · '
-                            f'{"ЛОНГ" if p.side == "long" else "ШОРТ"} · x{fmt(p.leverage)}\n'
-                            f'Сейчас: {signed(p.roi(price))}\nMark price: {fmt(price)}\n'
-                            f'Цель: {signed(target)}\nБез комиссий и funding.' + foot)
-                    self.db.execute('''INSERT OR IGNORE INTO outbox
-                      (position_id,event,chat,body) VALUES (?,?,?,?)''',
-                      (row['id'], event, row['chat'], body))
-                    if event.endswith('_hit'):
-                        self.db.execute('UPDATE positions SET active=0 WHERE id=?', (row['id'],))
+                event,threshold,kind=selected
+                target=p.tp if kind=='tp' else p.sl
+                label='тейка' if kind=='tp' else 'стопа'
+                hit=event.endswith('_hit')
+                critical=hit or event.endswith('_5')
+                if hit:
+                    title=f'🚨 Цена достигла уровня {label} {signed(target)}.'
+                    foot='\nОтслеживание этой ноги завершено. Проверь обе позиции на биржах; бот не подтверждает исполнение ордеров.'
+                else:
+                    title=f'{"🚨 КРИТИЧЕСКИЙ" if critical else "⚠️"} Порог за {fmt(abs(target-threshold))} п.п. до {label}: {signed(threshold)}'
+                    foot=''
+                body=(f'{title}\n#{row["id"]} {row["venue"]} {p.symbol} · '
+                      f'{"ЛОНГ" if p.side=="long" else "ШОРТ"} · x{fmt(p.leverage)}\n'
+                      f'Сейчас: {signed(p.roi(price))}\nMark price: {fmt(price)}\nЦель: {signed(target)}\n'
+                      f'Снимок: {datetime.fromtimestamp(now,timezone.utc):%H:%M:%S} UTC. Без комиссий и funding.'+foot+f'\nОстановить повторы: /ack {row["id"]}')
+                total=1 if hit else 3
+                priority=100 if hit else 80 if critical else 50
+                self.db.execute("""INSERT OR IGNORE INTO outbox
+                  (position_id,event,chat,body,repeat_total,next_at,priority,alarm_state)
+                  VALUES (?,?,?,?,?,?,?,?)""",(row['id'],event,row['chat'],body,total,now,priority,'pending' if critical else 'none'))
+                existing=self.db.execute('SELECT * FROM outbox WHERE position_id=? AND event=?',(row['id'],event)).fetchone()
+                if not hit and existing['repeat_total']==1:
+                    # Old-version warnings already sent count as the first of
+                    # three; upgrade only while the live threshold still holds.
+                    self.db.execute("UPDATE outbox SET repeat_total=3,sent=0,next_at=?,priority=?,alarm_state=? WHERE id=?",
+                                    (now,priority,'pending' if critical else 'none',existing['id']))
+                self.db.execute('UPDATE outbox SET body=? WHERE id=? AND sent=0',(body,existing['id']))
+                if hit:
+                    self.db.execute('UPDATE positions SET active=0 WHERE id=?',(row['id'],))
 
-    def pending(self):
-        return self.db.execute('SELECT * FROM outbox WHERE sent=0 ORDER BY id').fetchall()
+    def pending(self,now=None):
+        now=time.time() if now is None else now
+        return self.db.execute('SELECT * FROM outbox WHERE sent=0 AND next_at<=? ORDER BY priority DESC,next_at,id',(now,)).fetchall()
 
-    def delivered(self, ident):
+    @staticmethod
+    def delivery_text(row):
+        if row['repeat_total']>1:
+            return f'🔔 Сигнал {row["delivered_count"]+1}/{row["repeat_total"]}\n'+row['body']
+        return row['body']
+
+    def delivered(self,ident,now=None):
+        now=time.time() if now is None else now
         with self.db:
-            self.db.execute('UPDATE outbox SET sent=1 WHERE id=?', (ident,))
+            self.db.execute("""UPDATE outbox SET delivered_count=delivered_count+1,
+              sent=CASE WHEN delivered_count+1>=repeat_total THEN 1 ELSE 0 END,
+              next_at=? WHERE id=? AND sent=0""",(now+10,ident))
+
+    def ready(self,ident,now=None):
+        now=time.time() if now is None else now
+        return self.db.execute('SELECT * FROM outbox WHERE id=? AND sent=0 AND next_at<=?',(ident,now)).fetchone()
+
+    def acknowledge(self,chat,position):
+        with self.db:
+            row=self.db.execute('SELECT id FROM positions WHERE id=? AND chat=?',(position,chat)).fetchone()
+            if not row:
+                return False
+            self.db.execute("UPDATE outbox SET sent=1,alarm_state=CASE WHEN alarm_state='pending' THEN 'cancelled' ELSE alarm_state END WHERE position_id=?",(position,))
+            return True
+
+    def claim_alarm(self,now=None):
+        now=time.time() if now is None else now
+        with self.db:
+            rows=self.db.execute("SELECT * FROM outbox WHERE alarm_state='pending' AND next_at<=? ORDER BY priority DESC,id",(now,)).fetchall()
+            if not rows:
+                return None
+            last=float(self.get('last_alarm_attempt','0'))
+            if now-last<60:
+                self.db.executemany("UPDATE outbox SET alarm_state='coalesced' WHERE id=?",[(r['id'],) for r in rows])
+                return None
+            row=rows[0]
+            self.db.execute("UPDATE outbox SET alarm_state='claimed' WHERE id=?",(row['id'],))
+            self.db.executemany("UPDATE outbox SET alarm_state='coalesced' WHERE id=?",[(r['id'],) for r in rows[1:]])
+            self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',('last_alarm_attempt',str(now)))
+            return row
+
+    def alarm_result(self,ident,status):
+        with self.db:
+            self.db.execute('UPDATE outbox SET alarm_state=? WHERE id=?',(status,ident))

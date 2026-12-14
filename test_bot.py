@@ -80,10 +80,10 @@ class Persistence(unittest.TestCase):
 
     def test_gap_emits_passed_levels_and_hit_then_stops(self):
         self.store.evaluate({0: '95'})
-        self.assertEqual([r['event'] for r in self.store.pending()], ['sl_10','sl_5','sl_hit'])
+        self.assertEqual([r['event'] for r in self.store.pending()], ['sl_hit'])
         self.assertEqual(len(self.store.rows()), 0)
         self.store.evaluate({0: '105'})
-        self.assertEqual(len(self.store.pending()), 3)
+        self.assertEqual(len(self.store.pending()), 1)
 
     def test_duplicate_telegram_update_is_idempotent(self):
         self.assertEqual(self.store.add(123, 1, 0, self.p), self.ident)
@@ -101,7 +101,7 @@ class Persistence(unittest.TestCase):
 
 
 class TelegramFlow(unittest.IsolatedAsyncioTestCase):
-    async def test_demo_sends_two_alerts_and_does_not_create_real_positions(self):
+    async def test_demo_sends_three_critical_alerts_and_does_not_create_real_positions(self):
         b = Bot(None, 'fake', 123, ':memory:')
         b.send = AsyncMock()
         update = {'update_id':1234, 'message': {'chat':{'id':123,'type':'private'},
@@ -109,8 +109,8 @@ class TelegramFlow(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import patch
         with patch('bot.asyncio.sleep', new=AsyncMock()):
             await b.command(update)
-        self.assertEqual(b.send.await_count, 2)
-        self.assertIn('Сейчас: -30%', b.send.call_args_list[0].args[1])
+        self.assertEqual(b.send.await_count, 3)
+        self.assertIn('Сейчас: -35%', b.send.call_args_list[0].args[1])
         self.assertIn('Сейчас: -35%', b.send.call_args_list[1].args[1])
         self.assertTrue(all('ТЕСТ' in call.args[1] for call in b.send.call_args_list))
         self.assertEqual(len(b.store.rows()), 0)

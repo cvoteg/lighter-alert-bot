@@ -9,7 +9,8 @@ from pathlib import Path
 import aiohttp
 
 from core import HELP, Store, dec, describe, fmt, parse_position, signed
-from hedges import HedgeMonitor, parse_message, funding_direction, direction_text, hourly_from_rest, rate_text, FundingHealth
+from hedges import PositionGroups, parse_message
+from alarm_alerts import Bark, AlarmError
 
 LOG = logging.getLogger('lighter-alerts')
 
@@ -47,8 +48,8 @@ class Bot:
         self.other_markets = {}
         self.other_prices = {}
         self.other_ok = {}
-        self.funding_stats = {'CORE':{},'RH':{}}
-        self.hedges = HedgeMonitor(self.store)
+        self.hedges = PositionGroups(self.store)
+        self.alarm=Bark(session,os.getenv('BARK_DEVICE_KEY',''),os.getenv('BARK_DAY_VOLUME','2'),os.getenv('BARK_NIGHT_VOLUME','10'))
 
     async def tg(self, method, **payload):
         # Never log HTTP exceptions: their URL contains the bot token.
@@ -128,11 +129,11 @@ class Bot:
             try:
                 p = parse_position('$BTC long x10 вход 100 тейк +40% стоп -40%')
                 demo.add(chat, 0, 0, p)
-                for price in ('97', '96.5'):
-                    demo.evaluate({0: price})
-                    for row in demo.pending():
-                        await self.send(chat, '🧪 ТЕСТ — вымышленные цены, реальная позиция не добавлена.\n\n' + row['body'])
-                        demo.delivered(row['id'])
+                demo.evaluate({0: '96.5'},now=0)
+                for index in range(3):
+                    for row in demo.pending(now=index*10):
+                        await self.send(chat,'🧪 ТЕСТ — вымышленные цены, реальная позиция не добавлена.\n\n'+demo.delivery_text(row))
+                        demo.delivered(row['id'],now=index*10)
                         await asyncio.sleep(1.05)
             finally:
                 demo.db.close()
@@ -143,9 +144,25 @@ class Bot:
                 age = int(time.monotonic()-last) if last else None
                 lines.append(f'{venue}: '+(f'цены {age} сек. назад' if age is not None else 'нет цен')+
                              (' ⚠️' if not self.fresh(venue) else ' ✅'))
-                fresh_stats = sum(time.time()-x.get('received_at',0)<30 for x in self.funding_stats[venue].values())
-                lines.append(f'Фандинг {venue}: {fresh_stats} свежих рынков')
-            await self.send(chat,'\n'.join(lines)+f'\nПозиций: {len(self.store.rows(chat))}; хеджей: {len(self.hedges.rows(chat))}.')
+            await self.send(chat,'\n'.join(lines)+f'\nПозиций: {len(self.store.rows(chat))}; пар: {len(self.hedges.rows(chat))}.\nЦеновые повторы: 3 × 10 сек.\nГромкий сигнал: '+('Bark настроен; проверить /alarmtest.' if self.alarm.enabled else 'не настроены.'))
+        elif command == '/alarmtest':
+            if not self.alarm.enabled:
+                await self.send(chat,'Bark пока не настроен: нужен BARK_DEVICE_KEY.')
+            else:
+                await self.send(chat,'🔊 Отправляю тест Bark: громкий сигнал до 30 секунд. Это не сигнал по позиции.')
+                try:
+                    self.store.set('last_alarm_attempt',time.time())
+                    result=await self.alarm.request(test=True)
+                    await self.send(chat,result)
+                except (AlarmError,asyncio.TimeoutError) as exc:
+                    await self.send(chat,str(exc) if isinstance(exc,AlarmError) else 'Тайм-аут Bark: доставка не подтверждена. Автоматически повторять не буду.')
+        elif command == '/ack':
+            try:
+                ident=int(text.split()[1])
+            except (ValueError,IndexError):
+                raise ValueError('Пример: /ack 12')
+            await self.send(chat,'Повторы текущих сигналов остановлены. Следующие пороги продолжают отслеживаться.'
+                            if self.store.acknowledge(chat,ident) else 'Позиция не найдена.')
         elif command == '/hedges':
             rows=self.hedges.rows(chat)
             if not rows:
@@ -160,22 +177,6 @@ class Bot:
             except (ValueError,IndexError):
                 raise ValueError('Пример: /deletehedge 1')
             await self.send(chat,'Связка и её алерты удалены.' if self.hedges.remove(chat,ident) else 'Хедж не найден.')
-        elif command == '/funding':
-            symbol=text.partition(' ')[2].strip().upper().lstrip('$')
-            if not symbol:
-                raise ValueError('Пример: /funding AAPL')
-            samples=[]
-            for venue in ('CORE','RH'):
-                market=self.resolve(symbol,venue)
-                stat=self.funding_stats[venue].get(int(market['market_id']))
-                if not stat or time.time()-stat.get('received_at',0)>30 or stat.get('current_funding_rate') is None:
-                    raise ValueError(f'Нет свежего фандинга {venue} для {symbol}.')
-                samples.append(stat)
-            c,r=samples
-            direction=funding_direction(c['current_funding_rate'],r['current_funding_rate'])
-            await self.send(chat,f'{symbol}\nCORE: {rate_text(c["current_funding_rate"])}\n'
-                            f'RH: {rate_text(r["current_funding_rate"])}\n'+direction_text(direction)+
-                            '\nПредварительное направление. Начисление буста бот не подтверждает.')
         elif command == '/markets':
             query = text.partition(' ')[2].strip().upper().lstrip('$')
             symbols = sorted(m['symbol'] for m in self.markets if query in m['symbol'].upper())
@@ -225,7 +226,7 @@ class Bot:
                     levels.append(('Тейк' if kind=='tp' else 'Стоп')+': '+(', '.join(values) or 'только достижение цели'))
                 parts.append(f'#{ids[venue]} {venue}\n'+describe(p)+'\nПредупреждения: '+ '; '.join(levels))
             await self.send(chat,'✅ Сохранено\n\n'+'\n\n'.join(parts)+
-                ('\n\nКонтроль фандинга включён: /hedges.' if len(legs)==2 else '')+
+                ('\n\nОбе ноги сохранены. Список связок: /hedges.' if len(legs)==2 else '')+
                 '\nБез комиссий и funding. Если пороги уже пройдены, уведомлю сразу.')
             for venue,p,mid in legs:
                 self.store.evaluate(self.prices_for(venue),venue)
@@ -271,107 +272,14 @@ class Bot:
                     pass
             await asyncio.sleep(max(0.1,self.interval-(time.monotonic()-started)))
 
-    async def funding_stream(self,venue):
-        while True:
-            try:
-                url=self.bases[venue].replace('https:','wss:').replace('http:','ws:')+'/stream'
-                async with self.session.ws_connect(url,heartbeat=20,receive_timeout=40) as ws:
-                    await ws.send_json({'type':'subscribe','channel':'market_stats/all'})
-                    async for message in ws:
-                        if message.type!=aiohttp.WSMsgType.TEXT:
-                            continue
-                        data=json.loads(message.data)
-                        if data.get('type')=='ping':
-                            await ws.send_json({'type':'pong'})
-                        rows=data.get('market_stats',{})
-                        if isinstance(rows,dict) and 'market_id' in rows:
-                            rows={str(rows['market_id']):rows}
-                        if not isinstance(rows,dict):
-                            continue
-                        for key,stat in rows.items():
-                            if not isinstance(stat,dict) or not key.isdigit():
-                                continue
-                            # WS is used for the last published settlement only. Current
-                            # rates/freshness come from independent REST snapshots.
-                            if 'funding_rate' not in stat or 'funding_timestamp' not in stat:
-                                continue
-                            current=self.funding_stats[venue].setdefault(int(key),{})
-                            current.update(funding_rate=stat['funding_rate'],
-                                           funding_timestamp=stat['funding_timestamp'],
-                                           settled_received_at=time.time())
-            except (aiohttp.ClientError,asyncio.TimeoutError,ValueError,KeyError):
-                LOG.warning('Funding stream unavailable for %s; retrying',venue)
-            finally:
-                for stat in self.funding_stats[venue].values():
-                    stat.pop('settled_received_at',None)
-                    stat.pop('funding_timestamp',None)
-                    stat.pop('funding_rate',None)
-            await asyncio.sleep(3)
-
-    async def refresh_funding(self,venue):
-        async with self.session.get(self.bases[venue]+'/api/v1/funding-rates',
-                                    timeout=aiohttp.ClientTimeout(total=12)) as response:
-            response.raise_for_status()
-            data=await response.json()
-        if data.get('code')!=200 or not isinstance(data.get('funding_rates'),list):
-            raise ValueError('Invalid funding snapshot')
-        now=time.time()
-        rates={}
-        for row in data['funding_rates']:
-            if row.get('exchange')!='lighter':
-                continue
-            mid=int(row['market_id'])
-            if mid in rates:
-                raise ValueError('Duplicate own-venue funding rate')
-            rates[mid]=dict(self.funding_stats[venue].get(mid,{}),
-                            current_funding_rate=hourly_from_rest(row['rate']),
-                            received_at=now,source='REST /funding-rates',symbol=row['symbol'])
-        if not rates:
-            raise ValueError('No own-venue funding rates')
-        # A complete fresh response replaces the current-rate map: missing markets
-        # must not silently retain an old estimate.
-        self.funding_stats[venue]=rates
-
-    async def funding_poll(self,venue):
-        while True:
-            started=time.monotonic()
-            try:
-                await self.refresh_funding(venue)
-            except (aiohttp.ClientError,asyncio.TimeoutError,ValueError,KeyError):
-                LOG.warning('REST funding snapshot unavailable for %s; retrying',venue)
-            await asyncio.sleep(max(1,10-(time.monotonic()-started)))
-
-    async def funding_loop(self):
-        health=FundingHealth()
-        while True:
-            try:
-                self.hedges.evaluate(self.funding_stats)
-                active=self.hedges.rows()
-                now=time.time()
-                missing=False
-                for row in active:
-                    for venue,key in [('CORE','core_id'),('RH','rh_id')]:
-                        leg=self.store.db.execute('SELECT market FROM positions WHERE id=?',(row[key],)).fetchone()
-                        stat=self.funding_stats[venue].get(leg['market']) if leg else None
-                        if not stat or now-stat.get('received_at',0)>30 or stat.get('current_funding_rate') is None:
-                            missing=True
-                event=health.observe(missing,time.monotonic(),active=bool(active))
-                if event=='lost':
-                    await self.send(self.owner,'⚠️ Подтверждена потеря свежего фандинга для твоего хеджа. '
-                                    'Свежие ставки длительно недоступны. Сигналы направления временно недоступны.')
-                    health.acknowledge(event)
-                elif event=='restored':
-                    await self.send(self.owner,'✅ Данные фандинга восстановлены: обе площадки снова дают свежие ставки.')
-                    health.acknowledge(event)
-            except (ValueError,KeyError,TelegramError,aiohttp.ClientError,asyncio.TimeoutError):
-                LOG.warning('Funding monitor unavailable; retrying')
-            await asyncio.sleep(1)
-
     async def deliver(self):
         while True:
-            for row in self.store.pending():
+            for queued in self.store.pending():
+                row=self.store.ready(queued['id'])
+                if row is None:
+                    continue
                 try:
-                    await self.send(row['chat'], row['body'])
+                    await self.send(row['chat'], self.store.delivery_text(row))
                     self.store.delivered(row['id'])
                     await asyncio.sleep(1.05)
                 except TelegramError as exc:
@@ -381,6 +289,27 @@ class Bot:
                 except (aiohttp.ClientError, asyncio.TimeoutError):
                     LOG.warning('Alert delivery connection unavailable; retrying')
                     break
+            await asyncio.sleep(1)
+
+    async def alarms_loop(self):
+        while True:
+            if not self.alarm.enabled:
+                with self.store.db:
+                    self.store.db.execute("UPDATE outbox SET alarm_state='disabled' WHERE alarm_state='pending'")
+            else:
+                row=self.store.claim_alarm()
+                if row is not None:
+                    try:
+                        await self.alarm.request()
+                        self.store.alarm_result(row['id'],'requested')
+                        LOG.info('Critical Bark alert accepted by provider')
+                    except (AlarmError,asyncio.TimeoutError):
+                        self.store.alarm_result(row['id'],'failed')
+                        LOG.warning('Critical Bark alert not confirmed; Telegram alerts remain active')
+                        try:
+                            await self.send(row['chat'],'⚠️ Критический ценовой сигнал: вызов Bark не подтверждён. Проверь ценовые уведомления Telegram. Автоповтора звонка не будет.')
+                        except (aiohttp.ClientError,asyncio.TimeoutError,TelegramError):
+                            pass
             await asyncio.sleep(1)
 
 
@@ -401,11 +330,9 @@ async def main():
             raise SystemExit('Не удалось проверить Telegram-бота. Проверь токен и подключение.')
         if webhook.get('url'):
             raise SystemExit('У бота установлен webhook. Используй отдельного бота без webhook для этого проекта.')
-        LOG.info('Bot started; only the configured Telegram owner can use it')
+        LOG.info('Price alerts started: Core/RH, 3 repeats, no funding monitor; owner-only')
         await asyncio.gather(bot.prices_loop('CORE'), bot.prices_loop('RH'),
-                             bot.funding_stream('CORE'),bot.funding_stream('RH'),
-                             bot.funding_poll('CORE'),bot.funding_poll('RH'),
-                             bot.funding_loop(),bot.updates(),bot.deliver())
+                             bot.updates(),bot.deliver(),bot.alarms_loop())
 
 
 if __name__ == '__main__':
